@@ -36,6 +36,61 @@ docker compose down -v --remove-orphans
 
 `backend/domain` 按入所、家庭、匹配、邀约和监护交接分工，`backend/core` 提供基础设施，`backend/migrations` 执行 PostgreSQL 约束。物种枚举在 `intake.py` 和入所迁移中定义，邀约状态在邀请迁移和 `offers.py`、`custody.py` 维护，角色在基础迁移及各路由声明。许可证见 LICENSE。
 
+## 交班批量清单（600 只 / 240 户 / 80 条历史）
+
+交班前需要把整批入所卡一次性分到名册中的家庭。旧做法逐只取“候选第一”，同一户会被反复排前，且直接拿决策树叶比例当成功数偏乐观。`domain/handoff_batch.py` 提供确定性的全局批量规划引擎，CLI、HTTP API 与 worker 共用同一套计算。
+
+**每条动物恰好一个结局**：`assigned`（含 `home_code`、确定性床号 `bed_code=BED-<户>-<槽位>`、校准后 `probability`）或 `unassigned`（`reason_code` 为 `NO_ELIGIBLE_HOME` / `CAPACITY_EXHAUSTED`，附中文原因与各户排除理由）。硬约束与 `domain/eligibility.py` 一致（停用、物种、体重上限、安静天数、单独房间），容量同时扣除 `placements` 中 `accepted/handed_over` 的既有占床。
+
+**全局均衡分配**：按合格家庭数升序（最受限的动物先分），选择键为“预测概率 − 0.18×已批占槽边际成本 − 空户开启奖励 0.06（新户再加 0.03）+ 户代码字典序”，避免同一户重复排前；随后用增广路修复把可救的未安排动物补到最大匹配，再用一次确定性交换保证“条件合格但尚无记录的新户”至少拿到一只。600/240 场景下 240 户全部用上、单户最多 4–5 只。
+
+**保守且不歧视新户的预测**：沿用固定种子 29 的三层决策树（`max_depth=3, min_samples_leaf=4`），叶比例按物种基率做 Beta 收缩；户级历史（名册可选字段 `history_n/history_completed` 或 `history` 布尔列表）同样 Beta 收缩（先验强度 14），并按 `n/(n+10)` 与树叶率混合——3 战 3 胜的新户概率被压到约 0.72，零记录户仍拿到物种基率对应的特征预测而不是 0。另有基于 80 条历史的确定性 5 折折外审计，得到只降不升的校准系数（地板 0.75），最后乘全局安全系数 0.92 并封顶 0.90。回收结果后 `reconcile` 强制核对 `Σ预测 ≤ 实际完成×(1+5%)`，输出 `guard=PASS/FAIL`、分户比值和下一批建议系数。
+
+**确定性与中断恢复**：批次号 `HB-<sha256(规范化输入+参数+引擎版本)前12位>`；清单不含墙钟或随机量，同输入同参数重跑逐字节一致。分配每 25 只动物把游标、负载、已提交分配原子写入检查点；进程在任意分块后中断，用同一批命令/`/resume` 从检查点续跑，最终清单、床号占床、预测数与无中断运行完全相等（`tests/test_handoff_engine.py` 与 `tests/test_handoff_cli.py` 断言）。
+
+**性能与内存**：600 动物 × 240 户 × 80 历史在本机实测 CLI 出清单约 2.3 秒、子进程峰值 RSS 约 121 MB（要求 20 秒、512 MB）。
+
+命令行（在 `backend/` 目录、使用安装了 `requirements.txt` 的 Python）：
+
+```sh
+# 生成 600/240/80 验收夹具并模拟回收结果
+python -m scripts.scale_fixture --outdir artifacts/fixture --animals 600 \
+    --homes 240 --history 80 --seed 20261208 --outcomes rule
+# 出清单（写 manifest-HB-*.json / .csv 与 checkpoints/）
+python -m scripts.handoff_plan plan \
+    --animals artifacts/fixture/animals.json --homes artifacts/fixture/homes.json \
+    --history artifacts/fixture/history.json --outdir artifacts/handoff
+# 故障注入后恢复（--crash-after 137 以退出码 3 留下检查点；重跑同一命令即续跑）
+python -m scripts.handoff_plan plan ... --crash-after 137
+python -m scripts.handoff_plan plan ...
+# 回收核对（outcomes 为 [{animal_code, completed}] 或 {动物: 布尔}）
+python -m scripts.handoff_plan reconcile \
+    --manifest artifacts/handoff/manifest-HB-*.json \
+    --outcomes artifacts/fixture/outcomes-rule.json \
+    --out artifacts/handoff/report.json
+
+# 或直接用 DATABASE_URL 从已入库的入所卡/名册/历史快照建批（容器内同样可用）
+DATABASE_URL=... python -m scripts.handoff_plan plan-db \
+    [--batch-id HB-xxx] [--crash-after 137] [--outdir artifacts/handoff]
+```
+
+HTTP（经网关 `http://127.0.0.1:18433` 或直连后端 `:19433`，先 `/auth/login` 取 Bearer）：
+
+| 方法与路径 | 角色 | 说明 |
+|---|---|---|
+| `POST /handoff-batches` | admin/operator | 从数据库入所卡/名册/历史快照建批并运行；body 可空，或 `{"batch_id","params","crash_after","force"}`；已完成同指纹批次幂等返回 |
+| `GET /handoff-batches` | 任意登录角色 | 批次列表 |
+| `GET /handoff-batches/{id}` | 任意登录角色 | 批次状态、摘要与完整清单 |
+| `GET /handoff-batches/{id}/manifest` | 任意登录角色 | 清单 JSON |
+| `GET /handoff-batches/{id}/manifest.csv` | 任意登录角色 | 清单 CSV 下载 |
+| `POST /handoff-batches/{id}/resume` | admin/operator | 从持久化检查点续跑同一批 |
+| `POST /handoff-batches/{id}/reconcile` | admin/operator | 提交回收结果（裸列表或 `{"outcomes":[...],"tolerance":0.05}`），返回 5% 守卫报告并留痕 |
+| `GET /handoff-batches/{id}/reconciliations` | 任意登录角色 | 历次核对报告 |
+
+持久化由迁移 `migrations/040_handoff_batches.sql` 建立 `handoff_batches`、`handoff_batch_items`、`handoff_reconciliations` 三张表；worker 注册了 `plan_handoff_batch` 任务（`domain/tasks.py`）。
+
+测试：`pytest tests/`（17 项，覆盖规模 SLA/内存、约束、均衡对比、确定性、检查点恢复、5% 校准、新户收缩与机会、CLI 子进程）。PostgreSQL 集成测试在设置 `HANDOFF_TEST_DATABASE_URL`（或 `DATABASE_URL`）且可达时运行，会在同一服务器上自建并销毁临时库；无数据库时自动跳过。
+
 ## 目录结构
 
 ```text
@@ -48,18 +103,26 @@ docker compose down -v --remove-orphans
 │   │   ├── auth_routes.py   登录和身份查询接口
 │   │   ├── jobs.py          后台任务入队与状态查询
 │   │   └── queue_worker.py  从 PostgreSQL 取任务，执行后记录结果并更新 Redis 心跳
-│   ├── domain/              动物入所、寄养家庭能力、邀约、交接和返还
+│   ├── domain/              动物入所、寄养家庭能力、邀约、交接、返还与交班批量清单
 │   │   ├── routes.py        业务 API 的路由入口
 │   │   ├── eligibility.py   筛查体重、隔离空间等家养条件
 │   │   ├── ranker.py        利用历史结果为寄养候选排序
+│   │   ├── handoff_batch.py 交班批量引擎：均衡分配、收缩校准、检查点恢复与回收核对
+│   │   ├── handoff_store.py 批量批次/清单/核对的 PostgreSQL 持久化与编排
+│   │   ├── handoff_routes.py 交班批次 REST 接口
+│   │   ├── handoff.py       handoff_batch 的简短导入别名
 │   │   ├── offers.py        管理寄养邀约与答复
 │   │   ├── custody.py       记录寄养交接和归还凭证
-│   │   ├── tasks.py         为 worker 注册本项目的异步任务
+│   │   ├── tasks.py         为 worker 注册本项目的异步任务（含 plan_handoff_batch）
 │   │   └── seed.py          准备业务演示数据
-│   ├── migrations/          按编号执行的 PostgreSQL 迁移，覆盖动物和家庭档案、寄养邀约及交接
-│   │   └── 001_core.sql     创建账号、审计事件和任务队列表
-│   └── scripts/             演示环境初始化命令
-│       └── seed_demo.py     初始化演示账号并导入业务样例
+│   ├── migrations/          按编号执行的 PostgreSQL 迁移，覆盖动物和家庭档案、寄养邀约、交接、交班批次
+│   │   ├── 001_core.sql     创建账号、审计事件和任务队列表
+│   │   └── 040_handoff_batches.sql 交班批次、逐动物清单与回收核对表
+│   └── scripts/             演示环境初始化与交班工具
+│       ├── seed_demo.py     初始化演示账号并导入业务样例
+│       ├── handoff_plan.py  交班清单 CLI（fixture 数据可选；plan / reconcile，支持崩溃续跑）
+│       └── scale_fixture.py 生成 600/240/80 验收夹具与模拟回收结果
+├── tests/                   pytest 不变量、CLI 子进程与 PostgreSQL 集成测试
 ├── gateway/                 Nginx 网关配置
 │   └── default.conf         转发 HTTP 请求到 API，并限制登录频率
 ├── .env.example             本地启动所需的环境变量示例
